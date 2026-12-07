@@ -1,55 +1,47 @@
 'use client';
 
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
-
-// Min-Heap Priority Queue for O(log N) slot ranking
-class MinHeap {
-  constructor() {
-    this.a = [];
-  }
-  push(key, value) {
-    const a = this.a;
-    a.push([key, value]);
-    let i = a.length - 1;
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (a[p][0] <= a[i][0]) break;
-      [a[p], a[i]] = [a[i], a[p]];
-      i = p;
-    }
-  }
-  pop() {
-    const a = this.a;
-    if (!a.length) return;
-    const t = a[0];
-    const l = a.pop();
-    if (a.length) {
-      a[0] = l;
-      let i = 0;
-      for (;;) {
-        let m = i;
-        const x = 2 * i + 1;
-        const y = x + 1;
-        if (x < a.length && a[x][0] < a[m][0]) m = x;
-        if (y < a.length && a[y][0] < a[m][0]) m = y;
-        if (m === i) break;
-        [a[m], a[i]] = [a[i], a[m]];
-        i = m;
-      }
-    }
-    return t;
-  }
-}
+import React, { useEffect, useRef } from 'react';
 
 const R = 7;
 const C = 14;
-const M = 5; // meters per grid step
-const ENT = [0, 0];
 const CAR_COLORS = ['#c8102e', '#232a35', '#3d7a4a', '#8b93a1', '#e7cf78', '#f6f4ef'];
 
 function roadAt(r, c) {
   return r % 3 === 0 || c === 0 || c === 13 || c === 6;
 }
+
+// Static visual-only bay layout (no DSA / Min-Heap / hashing logic)
+const STATIC_SPOTS = (() => {
+  const list = [];
+  for (let r = 0; r < R; r++) {
+    for (let c = 0; c < C; c++) {
+      if (!roadAt(r, c)) {
+        const id = 'ABCD'[[1, 2, 4, 5].indexOf(r)] + (c < 6 ? c : c - 1);
+        const col = CAR_COLORS[(r * 3 + c) % CAR_COLORS.length];
+        const occ = (r * 7 + c * 13 + r * c) % 5 < 2;
+        list.push({ r, c, id, col, occ });
+      }
+    }
+  }
+  return list;
+})();
+
+const FREE_COUNT = STATIC_SPOTS.filter((s) => !s.occ).length;
+const OCCUPIED_COUNT = STATIC_SPOTS.length - FREE_COUNT;
+
+const PLACEHOLDER_NEAREST = [
+  { rank: 1, id: 'A1', distance: '-- m' },
+  { rank: 2, id: 'A2', distance: '-- m' },
+  { rank: 3, id: 'A3', distance: '-- m' },
+  { rank: 4, id: 'A4', distance: '-- m' },
+  { rank: 5, id: 'A5', distance: '-- m' },
+];
+
+const PLACEHOLDER_DIRECTIONS = [
+  'Enter from gate [IN] and drive straight along the main lane.',
+  'Continue toward the parking aisle.',
+  'Turn into your parking slot and park.',
+];
 
 function renderCarSvg(c) {
   return (
@@ -109,173 +101,12 @@ const LAMPS = [
 
 export default function GridScanLotMap({
   userCar = { plate: 'LEA-1234', color: '#c8102e', passengers: '2' },
-  onBack,
 }) {
   const gridbgRef = useRef(null);
   const mwRef = useRef(null);
   const lotwRef = useRef(null);
 
-  // Initial spots state
-  const [spots, setSpots] = useState(() => {
-    const list = [];
-    for (let r = 0; r < R; r++) {
-      for (let c = 0; c < C; c++) {
-        if (!roadAt(r, c)) {
-          const acc = r === 1 ? [0, c] : r === 2 ? [3, c] : r === 4 ? [3, c] : [6, c];
-          const id = 'ABCD'[[1, 2, 4, 5].indexOf(r)] + (c < 6 ? c : c - 1);
-          const col = CAR_COLORS[(r * 3 + c) % CAR_COLORS.length];
-          const occ = (r * 7 + c * 13 + r * c) % 5 < 2;
-          list.push({ r, c, id, acc, col, occ });
-        }
-      }
-    }
-    return list;
-  });
-
-  const [selectedSlot, setSelectedSlot] = useState(null);
-  const [guidanceActive, setGuidanceActive] = useState(false);
-  const [animStep, setAnimStep] = useState(null);
-  const [arrived, setArrived] = useState(false);
-
-  // Compute BFS distances from entrance gate
-  const k = useCallback((p) => p[0] * C + p[1], []);
-
-  const { dist, prev } = useMemo(() => {
-    const d = {};
-    const p = {};
-    const q = [ENT];
-    d[k(ENT)] = 0;
-    for (let i = 0; i < q.length; i++) {
-      const [r, c] = q[i];
-      for (const [dr, dc] of [[0, 1], [1, 0], [0, -1], [-1, 0]]) {
-        const n = [r + dr, c + dc];
-        if (n[0] < 0 || n[1] < 0 || n[0] >= R || n[1] >= C || !roadAt(n[0], n[1]) || d[k(n)] != null) continue;
-        d[k(n)] = d[k(q[i])] + 1;
-        p[k(n)] = q[i];
-        q.push(n);
-      }
-    }
-    return { dist: d, prev: p };
-  }, [k]);
-
-  // Rank available spots using Min-Heap
-  const rankedSlots = useMemo(() => {
-    const heap = new MinHeap();
-    spots.forEach((s) => {
-      if (!s.occ) {
-        heap.push(dist[k(s.acc)] + 1, s);
-      }
-    });
-    const result = [];
-    while (result.length < 5) {
-      const item = heap.pop();
-      if (!item) break;
-      result.push(item[1]);
-    }
-    return result;
-  }, [spots, dist, k]);
-
-  // Route calculation
-  const routeTo = useCallback(
-    (to) => {
-      const p = [];
-      let cur = to;
-      while (cur) {
-        p.push(cur);
-        cur = prev[k(cur)];
-      }
-      return p.reverse();
-    },
-    [prev, k]
-  );
-
-  // Auto-select nearest slot on initial load or slot vacancy changes
-  useEffect(() => {
-    if (!selectedSlot || selectedSlot.occ) {
-      if (rankedSlots.length > 0) {
-        setSelectedSlot(rankedSlots[0]);
-      }
-    }
-  }, [rankedSlots, selectedSlot]);
-
-  // Current active path to selected parking bay
-  const path = useMemo(() => {
-    if (!selectedSlot) return [];
-    return routeTo(selectedSlot.acc).concat([[selectedSlot.r, selectedSlot.c]]);
-  }, [selectedSlot, routeTo]);
-
-  // Turn-by-turn directions generator
-  const directions = useMemo(() => {
-    if (path.length <= 1) return [];
-    const out = [];
-    let seg = null;
-    let h = [0, 1];
-    for (let i = 1; i < path.length; i++) {
-      const d = [path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]];
-      if (seg && seg.d[0] === d[0] && seg.d[1] === d[1] && i < path.length - 1) {
-        seg.n++;
-      } else {
-        const cr = h[0] * d[1] - h[1] * d[0];
-        seg = { d, n: 1, t: cr < 0 ? 'right' : cr > 0 ? 'left' : 'straight' };
-        out.push(seg);
-        h = d;
-      }
-    }
-    return out.map((s, i) => {
-      const last = i === out.length - 1;
-      if (last) {
-        return `Turn <b>${s.t}</b> into <b>slot ${selectedSlot ? selectedSlot.id : ''}</b> and park.`;
-      }
-      if (i === 0) {
-        return `Enter and ${s.t === 'straight' ? 'drive straight' : 'turn <b>' + s.t + '</b> and drive'} for ~${s.n * M} m.`;
-      }
-      return `Turn <b>${s.t}</b> and continue ~${s.n * M} m.`;
-    });
-  }, [path, selectedSlot]);
-
-  // Refresh availability handler
-  const handleRefresh = () => {
-    setSpots((prevSpots) => {
-      const next = [...prevSpots];
-      for (let i = 0; i < 4; i++) {
-        const idx = Math.floor(Math.random() * next.length);
-        next[idx] = { ...next[idx], occ: !next[idx].occ };
-      }
-      return next;
-    });
-  };
-
-  // Start animated guidance
-  const handleStartGuidance = () => {
-    if (guidanceActive || path.length <= 1) return;
-    setGuidanceActive(true);
-    setArrived(false);
-    let step = 0;
-
-    const interval = setInterval(() => {
-      if (step >= path.length) {
-        clearInterval(interval);
-        setGuidanceActive(false);
-        setArrived(true);
-        setAnimStep(null);
-        return;
-      }
-
-      const p = path[step];
-      const nextP = path[step + 1] || path[step - 1] || p;
-      const dr = nextP[0] - p[0];
-      const dc = nextP[1] - p[1];
-      const ang =
-        step + 1 < path.length
-          ? (Math.atan2(dc, -dr) * 180) / Math.PI
-          : (Math.atan2(p[1] - path[step - 1][1], -(p[0] - path[step - 1][0])) * 180) / Math.PI;
-
-      setAnimStep({ coord: p, angle: ang });
-      step++;
-    }, 350);
-  };
-
-  // WebGL2 GridScan effect
+  // WebGL2 GridScan effect (visual background & 3D perspective stage only)
   useEffect(() => {
     const container = gridbgRef.current;
     if (!container) return;
@@ -763,9 +594,6 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
     };
   }, []);
 
-  const freeCount = spots.filter((s) => !s.occ).length;
-  const occupiedCount = spots.length - freeCount;
-
   return (
     <section className="page map-view on">
       <main style={{ maxWidth: 1280, margin: '0 auto', padding: '0 20px 60px' }}>
@@ -811,77 +639,27 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
                         const isEntrance = r === 0 && c === 0;
 
                         if (isRoad) {
-                          const pathIdx = path.findIndex(([pr, pc]) => pr === r && pc === c);
-                          const isPath = pathIdx !== -1;
-                          let arrowAngle = 0;
-                          if (isPath) {
-                            const p = path[pathIdx];
-                            const n = path[pathIdx + 1] || path[pathIdx - 1] || p;
-                            const dr = n[0] - p[0];
-                            const dc = n[1] - p[1];
-                            arrowAngle = (Math.atan2(dc, -dr) * 180) / Math.PI;
-                          }
-
-                          const isAnimCurrent =
-                            animStep && animStep.coord[0] === r && animStep.coord[1] === c;
-
                           return (
                             <div
                               key={`${r}-${c}`}
-                              className={`road ${isEntrance ? 'ent' : r % 3 === 0 ? 'h' : 'v'} ${
-                                isPath ? 'path' : ''
-                              }`}
+                              className={`road ${isEntrance ? 'ent' : r % 3 === 0 ? 'h' : 'v'}`}
                             >
                               {isEntrance && 'IN'}
-                              {isPath && !isEntrance && (
-                                <svg
-                                  className="arr"
-                                  viewBox="0 0 24 24"
-                                  style={{ transform: `rotate(${arrowAngle}deg)` }}
-                                  aria-hidden="true"
-                                >
-                                  <path d="M12 3.5L18.5 11H14V20H10V11H5.5L12 3.5Z" fill="#1f2430" />
-                                </svg>
-                              )}
-                              {isAnimCurrent && (
-                                <div
-                                  className="mk"
-                                  style={{ transform: `rotate(${animStep.angle}deg)` }}
-                                >
-                                  {renderCarSvg(userCar.color)}
-                                </div>
-                              )}
                             </div>
                           );
                         }
 
-                        // Parking slot
-                        const spot = spots.find((s) => s.r === r && s.c === c);
+                        // Static parking bay (non-interactive frontend)
+                        const spot = STATIC_SPOTS.find((s) => s.r === r && s.c === c);
                         if (!spot) return <div key={`${r}-${c}`} />;
-
-                        const isSelected = selectedSlot && selectedSlot.id === spot.id;
-                        const isAnimCurrent =
-                          animStep && animStep.coord[0] === r && animStep.coord[1] === c;
 
                         return (
                           <div
                             key={`${r}-${c}`}
-                            className={`${spot.occ ? 'occ' : 'free'} ${isSelected ? 'sel' : ''}`}
-                            onClick={() => {
-                              if (!spot.occ) {
-                                setSelectedSlot(spot);
-                              }
-                            }}
+                            className={spot.occ ? 'occ' : 'free'}
+                            style={{ cursor: 'default' }}
                           >
                             {spot.occ ? renderCarSvg(spot.col) : spot.id}
-                            {isAnimCurrent && (
-                              <div
-                                className="mk"
-                                style={{ transform: `rotate(${animStep.angle}deg)` }}
-                              >
-                                {renderCarSvg(userCar.color)}
-                              </div>
-                            )}
                           </div>
                         );
                       })
@@ -949,105 +727,79 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
                   Entrance
                 </span>
                 <span id="cnt" style={{ fontWeight: 700, color: 'var(--ink)' }}>
-                  {freeCount} free, {occupiedCount} occupied
+                  {FREE_COUNT} free, {OCCUPIED_COUNT} occupied
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Nearest Available Card on the Right */}
+          {/* Nearest Available Card on the Right (Static Frontend Only) */}
           <div className="nearest-card">
             <div className="nearest-inner">
               <h4>Nearest available</h4>
               <div className="nearest-list">
-                {rankedSlots.map((s, idx) => {
-                  const isSel = selectedSlot && selectedSlot.id === s.id;
-                  const meters = (dist[k(s.acc)] + 1) * M;
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      className={`nearest-item ${isSel ? 'on' : ''}`}
-                      onClick={() => setSelectedSlot(s)}
-                    >
-                      <span>
-                        #{idx + 1} Slot {s.id}
-                      </span>
-                      <span>{meters} m</span>
-                    </button>
-                  );
-                })}
-                {rankedSlots.length === 0 && <p className="dir-empty">Lot is full. Try again shortly.</p>}
+                {PLACEHOLDER_NEAREST.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="nearest-item"
+                  >
+                    <span>
+                      #{item.rank} Slot {item.id}
+                    </span>
+                    <span>{item.distance}</span>
+                  </button>
+                ))}
               </div>
-              <button type="button" className="refresh-btn" onClick={handleRefresh}>
+              <button type="button" className="refresh-btn">
                 Refresh availability
               </button>
             </div>
           </div>
         </div>
 
-        {/* ================= BOTTOM SECTION: DIRECTIONS (DOWNWARD, IN HORIZONTAL) ================= */}
+        {/* ================= BOTTOM SECTION: DIRECTIONS (STATIC FRONTEND ONLY) ================= */}
         <div className="directions-horizontal-card">
           <div className="dir-header-row">
             <div>
               <h4>Directions & Route Guidance</h4>
               <p style={{ margin: '4px 0 0', color: 'var(--mu)', fontSize: 14 }}>
-                Optimized shortest path from Entrance Gate [IN] to Bay {selectedSlot ? selectedSlot.id : '...'}
+                Optimized shortest path from Entrance Gate [IN] to Bay —
               </p>
             </div>
             <div className="dir-acts">
-              <button
-                type="button"
-                className="btn o"
-                onClick={onBack}
-              >
+              <button type="button" className="btn o">
                 Back
               </button>
               <button
                 type="button"
                 className="btn"
-                disabled={guidanceActive || path.length <= 1}
-                onClick={handleStartGuidance}
                 style={{ padding: '14px 28px' }}
               >
-                {guidanceActive ? 'Driving...' : 'Start guidance →'}
+                Start guidance →
               </button>
             </div>
           </div>
 
-          {/* Arrival Status Banner */}
-          {arrived && (
-            <div className="arrived-alert">
-              <span>✓</span> You have arrived at your allocated parking bay!
-            </div>
-          )}
-
           {/* Horizontal Steps Ribbon */}
-          {directions.length > 0 ? (
-            <div className="steps-ribbon">
-              {directions.map((stepText, idx) => {
-                const isLast = idx === directions.length - 1;
-                return (
-                  <React.Fragment key={idx}>
-                    <div className={`step-pill ${isLast ? 'dest' : ''}`}>
-                      <div className="step-badge">{idx + 1}</div>
-                      <div
-                        className="step-text"
-                        dangerouslySetInnerHTML={{ __html: stepText }}
-                      />
+          <div className="steps-ribbon">
+            {PLACEHOLDER_DIRECTIONS.map((stepText, idx) => {
+              const isLast = idx === PLACEHOLDER_DIRECTIONS.length - 1;
+              return (
+                <React.Fragment key={idx}>
+                  <div className={`step-pill ${isLast ? 'dest' : ''}`}>
+                    <div className="step-badge">{idx + 1}</div>
+                    <div className="step-text">{stepText}</div>
+                  </div>
+                  {!isLast && (
+                    <div className="step-arrow-divider" aria-hidden="true">
+                      ➔
                     </div>
-                    {!isLast && (
-                      <div className="step-arrow-divider" aria-hidden="true">
-                        ➔
-                      </div>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="dir-empty">Choose a slot on the map or list above to see directions.</p>
-          )}
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
         </div>
       </main>
     </section>

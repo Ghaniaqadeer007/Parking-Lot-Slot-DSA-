@@ -8,6 +8,7 @@ const Car3DViewer = dynamic(() => import('../components/Car3DViewer'), { ssr: fa
 const GridScanLotMap = dynamic(() => import('../components/GridScanLotMap'), { ssr: false });
 
 const CAR_COLORS = ['#c8102e', '#232a35', '#3d7a4a', '#8b93a1', '#e7cf78', '#f6f4ef'];
+const PLATE_PATTERN = /^[A-Z]{2,3}-[0-9]{3,4}$/; // e.g. LEA-1234 or LE-123
 
 function renderCoverCarSvg(c) {
   return (
@@ -38,65 +39,66 @@ export default function ParkFlowApp() {
   const turbRef = useRef(null);
   const boostRef = useRef(0);
 
-  // Warp text liquid displacement loop for Ghania's Cover Page
+  // Smooth wave animation for the "ParkFlow" title on Page 1
   useEffect(() => {
-    let animId;
-    const t0 = performance.now();
-    const reduce =
-      typeof window !== 'undefined' &&
-      window.matchMedia &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let frameId;
+    const startTime = performance.now();
 
-    function warpLoop(now) {
-      const t = (now - t0) / 1000;
-      const intro = Math.max(0, 95 * Math.exp(-(t - 0.1) * 1.25));
-      const idle = 3.2 + 1.6 * Math.sin(t * 1.4);
+    function animateTitle(now) {
+      const seconds = (now - startTime) / 1000;
+      const wave = 3.2 + 1.6 * Math.sin(seconds * 1.4);
       boostRef.current *= 0.94;
-      const amp = reduce ? 0 : t < 0.1 ? 95 : intro + idle + boostRef.current;
+      const strength = wave + boostRef.current;
 
       if (dispRef.current) {
-        dispRef.current.setAttribute('scale', amp.toFixed(2));
+        dispRef.current.setAttribute('scale', strength.toFixed(2));
       }
       if (turbRef.current) {
-        turbRef.current.setAttribute(
-          'baseFrequency',
-          (0.01 + 0.004 * Math.sin(t * 0.9)).toFixed(4) + ' ' + (0.045 + 0.01 * Math.cos(t * 0.7)).toFixed(4)
-        );
+        const freqX = (0.01 + 0.004 * Math.sin(seconds * 0.9)).toFixed(4);
+        const freqY = (0.045 + 0.01 * Math.cos(seconds * 0.7)).toFixed(4);
+        turbRef.current.setAttribute('baseFrequency', `${freqX} ${freqY}`);
       }
-      animId = requestAnimationFrame(warpLoop);
+      frameId = requestAnimationFrame(animateTitle);
     }
 
-    animId = requestAnimationFrame(warpLoop);
-    return () => cancelAnimationFrame(animId);
+    frameId = requestAnimationFrame(animateTitle);
+    return () => cancelAnimationFrame(frameId);
   }, []);
 
-  const handlePageTransition = (targetPage) => {
+  // Switch between pages with a short curtain wipe
+  function goToPage(pageName) {
     setWipeClass('wipe in');
     setTimeout(() => {
-      setCurrentPage(targetPage);
+      setCurrentPage(pageName);
       setWipeClass('wipe out');
-      if (typeof window !== 'undefined') window.scrollTo(0, 0);
+      window.scrollTo(0, 0);
     }, 560);
-    setTimeout(() => {
-      setWipeClass('wipe');
-    }, 1200);
-  };
+    setTimeout(() => setWipeClass('wipe'), 1200);
+  }
 
-  const handlePlateChange = (e) => {
-    const val = e.target.value.toUpperCase();
-    setPlate(val);
-    setPlateError('');
-  };
+  // Plate validation (2-3 letters, hyphen, 3-4 digits)
+  const isPlateValid = PLATE_PATTERN.test(plate);
 
-  const handleProceedToSlot = (e) => {
-    e.preventDefault();
-    const cleanPlate = plate.trim().toUpperCase();
-    if (!cleanPlate) {
-      setPlateError('Enter your plate number.');
-      return;
+  function checkPlate(value) {
+    if (!value) return 'Enter your plate number (e.g. LEA-1234).';
+    if (!PLATE_PATTERN.test(value)) {
+      return 'Use format: 2–3 letters, hyphen, 3–4 digits (e.g. LEA-1234 or LE-123).';
     }
-    handlePageTransition('map');
-  };
+    return '';
+  }
+
+  function onPlateChange(e) {
+    const clean = e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    setPlate(clean);
+    setPlateError(checkPlate(clean));
+  }
+
+  function onSubmitCar(e) {
+    e.preventDefault();
+    const error = checkPlate(plate);
+    setPlateError(error);
+    if (!error) goToPage('map');
+  }
 
   return (
     <>
@@ -171,7 +173,7 @@ export default function ParkFlowApp() {
           </p>
 
           <div className="cta">
-            <button className="btn" onClick={() => handlePageTransition('details')}>
+            <button className="btn" onClick={() => goToPage('details')}>
               Enter car details
               <svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
             </button>
@@ -216,7 +218,7 @@ export default function ParkFlowApp() {
                 Tell us about your visit. Next you will pick a slot.
               </p>
 
-              <form onSubmit={handleProceedToSlot} noValidate>
+              <form onSubmit={onSubmitCar} noValidate>
                 {/* Plate number */}
                 <label className="f" htmlFor="vn">
                   Plate number *
@@ -224,13 +226,22 @@ export default function ParkFlowApp() {
                 <input
                   id="vn"
                   type="text"
-                  placeholder="e.g. LEA-1234"
-                  style={{ textTransform: 'uppercase' }}
-                  maxLength={12}
+                  placeholder="e.g. LEA-1234 or LE-123"
+                  style={{
+                    textTransform: 'uppercase',
+                    borderColor: plateError ? 'var(--er)' : undefined,
+                  }}
+                  maxLength={8}
+                  pattern="[A-Z]{2,3}-[0-9]{3,4}"
+                  aria-invalid={Boolean(plateError)}
                   value={plate}
-                  onChange={handlePlateChange}
+                  onChange={onPlateChange}
+                  onBlur={() => setPlateError(checkPlate(plate))}
                   autoComplete="off"
                 />
+                <small style={{ display: 'block', marginTop: 6, fontSize: 12, color: 'var(--mu)' }}>
+                  Format: 2–3 letters, hyphen, 3–4 digits (e.g. LEA-1234, LE-123)
+                </small>
 
                 {/* Passengers */}
                 <div className="row" style={{ marginTop: 14 }}>
@@ -287,11 +298,11 @@ export default function ParkFlowApp() {
                   <button
                     type="button"
                     className="btn o"
-                    onClick={() => handlePageTransition('cover')}
+                    onClick={() => goToPage('cover')}
                   >
                     Back
                   </button>
-                  <button type="submit" className="btn">
+                  <button type="submit" className="btn" disabled={!isPlateValid}>
                     Choose my slot &rarr;
                   </button>
                 </div>
@@ -319,7 +330,6 @@ export default function ParkFlowApp() {
             color,
             passengers,
           }}
-          onBack={() => handlePageTransition('details')}
         />
       )}
 
