@@ -1,47 +1,66 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import TearTicket from './TearTicket';
 
 const R = 7;
 const C = 14;
-const CAR_COLORS = ['#c8102e', '#232a35', '#3d7a4a', '#8b93a1', '#e7cf78', '#f6f4ef'];
 
 function roadAt(r, c) {
   return r % 3 === 0 || c === 0 || c === 13 || c === 6;
 }
 
-// Static visual-only bay layout (no DSA / Min-Heap / hashing logic)
-const STATIC_SPOTS = (() => {
-  const list = [];
-  for (let r = 0; r < R; r++) {
-    for (let c = 0; c < C; c++) {
-      if (!roadAt(r, c)) {
-        const id = 'ABCD'[[1, 2, 4, 5].indexOf(r)] + (c < 6 ? c : c - 1);
-        const col = CAR_COLORS[(r * 3 + c) % CAR_COLORS.length];
-        const occ = (r * 7 + c * 13 + r * c) % 5 < 2;
-        list.push({ r, c, id, col, occ });
-      }
-    }
-  }
-  return list;
-})();
+function getArrowAngle(dr, dc) {
+  if (dc === 1) return 0;
+  if (dr === 1) return 90;
+  if (dc === -1) return 180;
+  return -90;
+}
 
-const FREE_COUNT = STATIC_SPOTS.filter((s) => !s.occ).length;
-const OCCUPIED_COUNT = STATIC_SPOTS.length - FREE_COUNT;
+function getCarAngle(dr, dc) {
+  if (dr === -1) return 0;
+  if (dc === 1) return 90;
+  if (dr === 1) return 180;
+  return -90;
+}
 
-const PLACEHOLDER_NEAREST = [
-  { rank: 1, id: 'A1', distance: '-- m' },
-  { rank: 2, id: 'A2', distance: '-- m' },
-  { rank: 3, id: 'A3', distance: '-- m' },
-  { rank: 4, id: 'A4', distance: '-- m' },
-  { rank: 5, id: 'A5', distance: '-- m' },
-];
+function formatClock(iso) {
+  if (!iso) return '--';
+  return new Date(iso).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
-const PLACEHOLDER_DIRECTIONS = [
-  'Enter from gate [IN] and drive straight along the main lane.',
-  'Continue toward the parking aisle.',
-  'Turn into your parking slot and park.',
-];
+function formatDate(iso) {
+  if (!iso) return '--';
+  return new Date(iso).toLocaleDateString([], {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function renderArrowSvg(angle) {
+  return (
+    <svg
+      className="arr"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      style={{ transform: `rotate(${angle}deg)` }}
+    >
+      <path
+        d="M5 12h14M13 6l6 6-6 6"
+        fill="none"
+        stroke="#14171C"
+        strokeWidth="3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 function renderCarSvg(c) {
   return (
@@ -100,11 +119,329 @@ const LAMPS = [
 ];
 
 export default function GridScanLotMap({
-  userCar = { plate: 'LEA-1234', color: '#c8102e', passengers: '2' },
+  userCar = { plate: 'LEA-1234', color: '#c8102e', passengers: '2', durationHours: 2 },
+  onBack,
+  onNextCar,
 }) {
   const gridbgRef = useRef(null);
   const mwRef = useRef(null);
   const lotwRef = useRef(null);
+  const driveTimerRef = useRef(null);
+
+  const [lotData, setLotData] = useState({
+    total: 0,
+    free: 0,
+    occupied: 0,
+    nearestOne: null,
+    nearest: [],
+    bays: [],
+    tickets: [],
+  });
+  const [selectedSlot, setSelectedSlot] = useState(null);
+  const [routeData, setRouteData] = useState(null);
+  // Flow phases: 'idle' -> 'directions' -> 'driving' -> 'parked' -> 'confirmed'
+  const [phase, setPhase] = useState('idle');
+  const [loadingLot, setLoadingLot] = useState(true);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [drivingStep, setDrivingStep] = useState(-1);
+  const [bookedSlot, setBookedSlot] = useState(null);
+  const [activeTicket, setActiveTicket] = useState(null);
+  const [ticketModalOpen, setTicketModalOpen] = useState(false);
+  const [tornTickets, setTornTickets] = useState({});
+  const [storedModalOpen, setStoredModalOpen] = useState(false);
+  const [statusError, setStatusError] = useState('');
+  const [previewTimestamp, setPreviewTimestamp] = useState(() => new Date().toISOString());
+
+  const cleanPlate = (userCar.plate || 'LEA-1234').trim().toUpperCase();
+  const durationHours = Number(userCar.durationHours) || 2;
+  const directionsVisible = phase !== 'idle';
+  const isDriving = phase === 'driving';
+  const isParkedPreview = phase === 'parked';
+  const isConfirmed = phase === 'confirmed';
+
+  const fetchRoute = useCallback(async (slotId) => {
+    if (!slotId) {
+      setRouteData(null);
+      return null;
+    }
+    try {
+      const res = await fetch(`/api/route?slot=${encodeURIComponent(slotId)}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      setRouteData(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const fetchLot = useCallback(
+    async (preferredSlot = null, preservePhase = false) => {
+      setLoadingLot(true);
+      setStatusError('');
+      try {
+        const res = await fetch('/api/lot', { cache: 'no-store' });
+        if (!res.ok) throw new Error('Failed to load parking lot status.');
+        const data = await res.json();
+        setLotData(data);
+
+        const existingBay = data.bays.find(
+          (b) => b.occupied && b.booking?.plate === cleanPlate
+        );
+
+        if (existingBay) {
+          const existingTicket = data.tickets.find(
+            (t) => t.ticketId === existingBay.booking?.ticketId
+          );
+          setBookedSlot(existingBay.id);
+          setSelectedSlot(existingBay.id);
+          setPhase('confirmed');
+          if (existingTicket) setActiveTicket(existingTicket);
+          await fetchRoute(existingBay.id);
+          return data;
+        }
+
+        if (!preservePhase) {
+          setBookedSlot(null);
+          setActiveTicket(null);
+          setPhase('idle');
+        }
+
+        const candidateId = preferredSlot || selectedSlot;
+        const candidateBay = candidateId
+          ? data.bays.find((b) => b.id === candidateId && !b.occupied)
+          : null;
+        const nextSlot = candidateBay
+          ? candidateBay.id
+          : data.nearestOne?.id || data.nearest[0]?.id || null;
+
+        setSelectedSlot(nextSlot);
+        if (nextSlot) {
+          await fetchRoute(nextSlot);
+        } else {
+          setRouteData(null);
+        }
+        return data;
+      } catch (err) {
+        setStatusError(err.message || 'Could not reach parking backend.');
+        return null;
+      } finally {
+        setLoadingLot(false);
+      }
+    },
+    [cleanPlate, fetchRoute, selectedSlot]
+  );
+
+  useEffect(() => {
+    fetchLot();
+    return () => {
+      if (driveTimerRef.current) clearInterval(driveTimerRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cleanPlate]);
+
+  const bayByCoord = useMemo(() => {
+    const map = new Map();
+    lotData.bays.forEach((b) => {
+      map.set(`${b.row},${b.col}`, b);
+    });
+    return map;
+  }, [lotData.bays]);
+
+  const selectedBayObj = useMemo(
+    () => lotData.bays.find((b) => b.id === selectedSlot) || null,
+    [lotData.bays, selectedSlot]
+  );
+
+  // Build preview ticket object after car parks (before final confirmation)
+  const displayTicket = useMemo(() => {
+    if (activeTicket) return activeTicket;
+    if (!selectedBayObj) return null;
+    const issued = new Date(previewTimestamp);
+    const validUntil = new Date(issued.getTime() + durationHours * 60 * 60 * 1000);
+    return {
+      ticketId: 'PREVIEW',
+      status: 'PENDING',
+      plate: cleanPlate,
+      color: userCar.color,
+      passengers: String(userCar.passengers),
+      slotId: selectedBayObj.id,
+      lane: selectedBayObj.lane,
+      aisle: selectedBayObj.aisle,
+      zone: selectedBayObj.zone,
+      tier: selectedBayObj.tier,
+      distanceMeters: selectedBayObj.meters,
+      durationHours,
+      hourlyRate: selectedBayObj.hourlyRate,
+      totalPrice: selectedBayObj.hourlyRate * durationHours,
+      currency: 'PKR',
+      issuedAt: issued.toISOString(),
+      validUntil: validUntil.toISOString(),
+      steps: routeData?.steps || [],
+    };
+  }, [activeTicket, selectedBayObj, previewTimestamp, durationHours, cleanPlate, userCar.color, userCar.passengers, routeData]);
+
+  // Road cells on the highlighted BFS path (shown once "View Direction" is clicked)
+  const pathStepInfo = useMemo(() => {
+    const map = new Map();
+    if (!directionsVisible) return map;
+    const path = routeData?.path || [];
+    for (let i = 0; i < path.length - 1; i++) {
+      const [r, c] = path[i];
+      const [nr, nc] = path[i + 1];
+      map.set(`${r},${c}`, {
+        index: i,
+        dr: nr - r,
+        dc: nc - c,
+      });
+    }
+    return map;
+  }, [directionsVisible, routeData]);
+
+  const handleSelectSlot = (slotId) => {
+    if (isDriving || isConfirmed) return;
+    setStatusError('');
+    setSelectedSlot(slotId);
+    setPhase('idle');
+    fetchRoute(slotId);
+  };
+
+  // Step 1: Show directions & highlighted BFS path to the nearest/selected slot
+  const handleViewDirection = async () => {
+    if (!selectedSlot || isDriving || isConfirmed) return;
+    setStatusError('');
+    let activeRoute = routeData;
+    if (!activeRoute || activeRoute.slotId !== selectedSlot) {
+      activeRoute = await fetchRoute(selectedSlot);
+    }
+    if (activeRoute) {
+      setPhase('directions');
+    }
+  };
+
+  // Step 2: Drive the car along the directions and park it on that spot
+  const handleParkCar = async () => {
+    if (!selectedSlot || isDriving || isConfirmed) return;
+    setStatusError('');
+    let activeRoute = routeData;
+    if (!activeRoute || activeRoute.slotId !== selectedSlot) {
+      activeRoute = await fetchRoute(selectedSlot);
+    }
+    const path = activeRoute?.path || [];
+    setPhase('driving');
+
+    if (path.length > 1) {
+      setDrivingStep(0);
+      let stepIdx = 0;
+      if (driveTimerRef.current) clearInterval(driveTimerRef.current);
+      driveTimerRef.current = setInterval(() => {
+        stepIdx += 1;
+        if (stepIdx >= path.length - 1) {
+          clearInterval(driveTimerRef.current);
+          driveTimerRef.current = null;
+          setDrivingStep(-1);
+          setPreviewTimestamp(new Date().toISOString());
+          setPhase('parked');
+        } else {
+          setDrivingStep(stepIdx);
+        }
+      }, 175);
+    } else {
+      setPreviewTimestamp(new Date().toISOString());
+      setPhase('parked');
+    }
+  };
+
+  // Step 3: Confirm & store the slot + ticket (triggered by Confirm button or tearing the ticket stub)
+  const handleConfirmTicket = async () => {
+    if (!selectedSlot || confirmBusy || isConfirmed) return;
+    setConfirmBusy(true);
+    setStatusError('');
+
+    try {
+      const res = await fetch('/api/book', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slotId: selectedSlot,
+          plate: cleanPlate,
+          color: userCar.color,
+          passengers: userCar.passengers,
+          durationHours,
+        }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setStatusError(data.error || 'Could not confirm this slot.');
+        setTicketModalOpen(false);
+        await fetchLot();
+        setConfirmBusy(false);
+        return;
+      }
+
+      setBookedSlot(data.bay.id);
+      setActiveTicket(data.ticket);
+      setTornTickets((prev) => ({ ...prev, [data.ticket.ticketId]: true }));
+      setPhase('confirmed');
+      await fetchLot(data.bay.id, true);
+    } catch {
+      setStatusError('Network error while confirming slot.');
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const handleReleaseFromHistory = async (ticket) => {
+    if (!ticket || ticket.status !== 'ACTIVE') return;
+    try {
+      const res = await fetch('/api/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slotId: ticket.slotId, plate: ticket.plate }),
+      });
+      if (res.ok) {
+        if (activeTicket?.ticketId === ticket.ticketId) {
+          setActiveTicket(null);
+          setBookedSlot(null);
+          setPhase('idle');
+        }
+        await fetchLot();
+      }
+    } catch {
+      // Ignore network errors
+    }
+  };
+
+  const activeDrivingCell =
+    drivingStep >= 0 && routeData?.path?.[drivingStep]
+      ? routeData.path[drivingStep]
+      : null;
+  const activeDrivingNext =
+    drivingStep >= 0 && routeData?.path?.[drivingStep + 1]
+      ? routeData.path[drivingStep + 1]
+      : null;
+  const activeDrivingAngle =
+    activeDrivingCell && activeDrivingNext
+      ? getCarAngle(
+          activeDrivingNext[0] - activeDrivingCell[0],
+          activeDrivingNext[1] - activeDrivingCell[1]
+        )
+      : 90;
+
+  const estimatedPrice = selectedBayObj
+    ? selectedBayObj.hourlyRate * durationHours
+    : null;
+  const activeStoredTickets = lotData.tickets || [];
+  const isDisplayTicketConfirmed = Boolean(
+    displayTicket && displayTicket.ticketId !== 'PREVIEW'
+  );
+  const closeTicketModal = () => {
+    setTicketModalOpen(false);
+    if (!isConfirmed) setActiveTicket(null);
+  };
 
   // WebGL2 GridScan effect (visual background & 3D perspective stage only)
   useEffect(() => {
@@ -617,7 +954,7 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
 
               {/* Chips row */}
               <div className="chips">
-                <span className="chip">{userCar.plate || 'PLATE'}</span>
+                <span className="chip">{cleanPlate}</span>
                 <span className="chip">
                   <span className="dot" style={{ background: userCar.color }} />
                   Colour
@@ -625,6 +962,18 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
                 <span className="chip">
                   {userCar.passengers} passenger{userCar.passengers === '1' ? '' : 's'}
                 </span>
+                <span className="chip">
+                  {durationHours} hr{durationHours === 1 ? '' : 's'}
+                </span>
+                {activeStoredTickets.length > 0 && (
+                  <button
+                    type="button"
+                    className="chip chip-btn"
+                    onClick={() => setStoredModalOpen(true)}
+                  >
+                    Stored Tickets ({activeStoredTickets.length})
+                  </button>
+                )}
               </div>
             </div>
 
@@ -637,29 +986,66 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
                       Array.from({ length: C }).map((_, c) => {
                         const isRoad = roadAt(r, c);
                         const isEntrance = r === 0 && c === 0;
+                        const coordKey = `${r},${c}`;
+                        const stepMeta = pathStepInfo.get(coordKey);
+                        const isCarHere =
+                          activeDrivingCell &&
+                          activeDrivingCell[0] === r &&
+                          activeDrivingCell[1] === c;
 
                         if (isRoad) {
                           return (
                             <div
                               key={`${r}-${c}`}
-                              className={`road ${isEntrance ? 'ent' : r % 3 === 0 ? 'h' : 'v'}`}
+                              className={`road ${isEntrance ? 'ent' : r % 3 === 0 ? 'h' : 'v'} ${stepMeta ? 'path' : ''}`}
                             >
-                              {isEntrance && 'IN'}
+                              {isEntrance && !isCarHere && 'IN'}
+                              {!isEntrance &&
+                                stepMeta &&
+                                !isCarHere &&
+                                renderArrowSvg(getArrowAngle(stepMeta.dr, stepMeta.dc))}
+                              {isCarHere && (
+                                <div
+                                  className="mk"
+                                  style={{ transform: `rotate(${activeDrivingAngle}deg)` }}
+                                >
+                                  {renderCarSvg(userCar.color)}
+                                </div>
+                              )}
                             </div>
                           );
                         }
 
-                        // Static parking bay (non-interactive frontend)
-                        const spot = STATIC_SPOTS.find((s) => s.r === r && s.c === c);
+                        // Live parking bay from backend Min-Heap / Hash Map
+                        const spot = bayByCoord.get(coordKey);
                         if (!spot) return <div key={`${r}-${c}`} />;
+
+                        const isSelected = selectedSlot === spot.id;
+                        const isMyBookedBay = bookedSlot === spot.id;
+                        const isParkedHereNow = isSelected && (isParkedPreview || isConfirmed);
+                        const isOccupiedVisual =
+                          (spot.occupied && !(isDriving && isSelected)) || isParkedHereNow;
+                        const carColorToRender = isParkedHereNow
+                          ? userCar.color
+                          : spot.booking?.color || '#232a35';
+                        const canClick =
+                          !spot.occupied && !isDriving && !isConfirmed;
 
                         return (
                           <div
                             key={`${r}-${c}`}
-                            className={spot.occ ? 'occ' : 'free'}
-                            style={{ cursor: 'default' }}
+                            className={`${isOccupiedVisual ? 'occ' : 'free'} ${isSelected || isMyBookedBay ? 'sel' : ''}`}
+                            style={{ cursor: canClick ? 'pointer' : 'default' }}
+                            title={
+                              isParkedHereNow
+                                ? `Bay ${spot.id} (${spot.lane}) • ${isConfirmed ? 'Confirmed' : 'Parked — View Ticket to Confirm'}`
+                                : spot.occupied
+                                ? `Bay ${spot.id} (${spot.lane}) • Occupied by ${spot.booking?.plate || 'Vehicle'}`
+                                : `Bay ${spot.id} (${spot.lane}) • ${spot.meters}m • PKR ${spot.hourlyRate}/hr`
+                            }
+                            onClick={() => canClick && handleSelectSlot(spot.id)}
                           >
-                            {spot.occ ? renderCarSvg(spot.col) : spot.id}
+                            {isOccupiedVisual ? renderCarSvg(carColorToRender) : spot.id}
                           </div>
                         );
                       })
@@ -727,81 +1113,541 @@ void main(){vec4 sc=texture(uScene,vUv);vec4 b=texture(uBloom,vUv)*uGlow;b.a=min
                   Entrance
                 </span>
                 <span id="cnt" style={{ fontWeight: 700, color: 'var(--ink)' }}>
-                  {FREE_COUNT} free, {OCCUPIED_COUNT} occupied
+                  {lotData.free} free, {lotData.occupied} occupied
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Nearest Available Card on the Right (Static Frontend Only) */}
+          {/* Nearest Available Card on the Right (Min-Heap Priority Queue) */}
           <div className="nearest-card">
             <div className="nearest-inner">
               <h4>Nearest available</h4>
-              <div className="nearest-list">
-                {PLACEHOLDER_NEAREST.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="nearest-item"
-                  >
-                    <span>
-                      #{item.rank} Slot {item.id}
+
+              {/* #1 Nearest One Slot Spotlight from Min-Heap root */}
+              {lotData.nearestOne && !isConfirmed && (
+                <div className="nearest-spotlight">
+                  <span className="nearest-spotlight-tag">Min-Heap #1 Nearest</span>
+                  <div className="nearest-spotlight-row">
+                    <span className="nearest-spotlight-slot">
+                      Bay {lotData.nearestOne.id}
                     </span>
-                    <span>{item.distance}</span>
-                  </button>
-                ))}
+                    <strong style={{ fontFamily: 'var(--serif)', fontStyle: 'italic', fontSize: 18 }}>
+                      {lotData.nearestOne.meters} m
+                    </strong>
+                  </div>
+                  <div className="nearest-spotlight-meta">
+                    {lotData.nearestOne.lane} • {lotData.nearestOne.zone} • PKR {lotData.nearestOne.hourlyRate}/hr
+                  </div>
+                </div>
+              )}
+
+              <div className="nearest-list">
+                {loadingLot && lotData.bays.length === 0 ? (
+                  <div className="dir-empty">Scanning nearest slots…</div>
+                ) : lotData.nearest.length === 0 ? (
+                  <div className="dir-empty">Parking lot is currently full.</div>
+                ) : (
+                  lotData.nearest.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`nearest-item ${selectedSlot === item.id ? 'on' : ''}`}
+                      disabled={isConfirmed || isDriving}
+                      onClick={() => handleSelectSlot(item.id)}
+                    >
+                      <span>
+                        #{idx + 1} Bay {item.id} ({item.lane})
+                      </span>
+                      <span>{item.meters} m</span>
+                    </button>
+                  ))
+                )}
               </div>
-              <button type="button" className="refresh-btn">
-                Refresh availability
+
+              <button
+                type="button"
+                className="refresh-btn"
+                disabled={loadingLot || isDriving}
+                onClick={() => fetchLot(selectedSlot, directionsVisible)}
+              >
+                {loadingLot ? 'Refreshing…' : 'Refresh availability'}
               </button>
             </div>
           </div>
         </div>
 
-        {/* ================= BOTTOM SECTION: DIRECTIONS (STATIC FRONTEND ONLY) ================= */}
+        {/* ================= BOTTOM SECTION: DIRECTIONS & TICKET ================= */}
         <div className="directions-horizontal-card">
+          {isParkedPreview && selectedBayObj && (
+            <div className="arrived-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap', background: 'rgba(242, 220, 138, 0.25)', borderColor: '#b79c52', color: '#5c460e' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span>🚗</span>
+                <span>
+                  Car parked in <strong>Bay {selectedBayObj.id}</strong> ({selectedBayObj.lane})! Click <strong>View Ticket</strong> to review &amp; confirm your slot.
+                </span>
+              </div>
+              <span style={{ fontSize: 12.5, fontWeight: 700 }}>Awaiting Confirmation</span>
+            </div>
+          )}
+
+          {isConfirmed && bookedSlot && activeTicket && (
+            <div className="arrived-alert" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span>✓</span>
+                <span>
+                  Selected &amp; Confirmed! <strong>{activeTicket.plate}</strong> is stored in{' '}
+                  <strong>Bay {activeTicket.slotId}</strong> ({activeTicket.lane}) •{' '}
+                  {activeTicket.currency} {activeTicket.totalPrice} for {activeTicket.durationHours} hr
+                  {activeTicket.durationHours === 1 ? '' : 's'}.
+                </span>
+              </div>
+              <span style={{ fontSize: 13, fontWeight: 700 }}>
+                Ticket #{activeTicket.ticketId} Stored
+              </span>
+            </div>
+          )}
+
+          {statusError && (
+            <div className="err" style={{ marginBottom: 14, fontSize: 14 }}>
+              {statusError}
+            </div>
+          )}
+
           <div className="dir-header-row">
             <div>
-              <h4>Directions & Route Guidance</h4>
+              <h4>Directions &amp; Route Guidance</h4>
               <p style={{ margin: '4px 0 0', color: 'var(--mu)', fontSize: 14 }}>
-                Optimized shortest path from Entrance Gate [IN] to Bay —
+                {isConfirmed && activeTicket
+                  ? `Confirmed & stored in Bay ${activeTicket.slotId} (${activeTicket.lane} • ${activeTicket.aisle}). Ready for the next car.`
+                  : isParkedPreview && selectedBayObj
+                  ? `Car is parked in Bay ${selectedBayObj.id} (${selectedBayObj.lane}). Open your ticket to confirm and store this slot.`
+                  : phase === 'directions' && selectedBayObj
+                  ? `Shortest BFS path to Bay ${selectedBayObj.id} (${selectedBayObj.lane} • ${selectedBayObj.meters}m). Click "Park Car" to drive in.`
+                  : selectedBayObj
+                  ? `Nearest spot ready: Bay ${selectedBayObj.id} (${selectedBayObj.lane} • ${selectedBayObj.meters}m • Est. PKR ${estimatedPrice} for ${durationHours}h)`
+                  : 'Select an available slot to view route guidance.'}
               </p>
             </div>
+
             <div className="dir-acts">
-              <button type="button" className="btn o">
-                Back
-              </button>
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: '14px 28px' }}
-              >
-                Start guidance →
-              </button>
+              {!isConfirmed && (
+                <button
+                  type="button"
+                  className="btn o"
+                  disabled={isDriving}
+                  onClick={() => onBack && onBack()}
+                >
+                  Back
+                </button>
+              )}
+
+              {phase === 'idle' && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '14px 28px' }}
+                  disabled={!selectedSlot}
+                  onClick={handleViewDirection}
+                >
+                  View Direction →
+                </button>
+              )}
+
+              {phase === 'directions' && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '14px 28px', background: 'var(--gr)' }}
+                  disabled={!selectedSlot}
+                  onClick={handleParkCar}
+                >
+                  Park Car in {selectedSlot} →
+                </button>
+              )}
+
+              {isDriving && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '14px 28px' }}
+                  disabled
+                >
+                  Parking in {selectedSlot}…
+                </button>
+              )}
+
+              {isParkedPreview && (
+                <button
+                  type="button"
+                  className="btn ticket-pop-btn"
+                  style={{ padding: '14px 28px' }}
+                  onClick={() => setTicketModalOpen(true)}
+                >
+                  🎟 View Ticket
+                </button>
+              )}
+
+              {isConfirmed && (
+                <>
+                  <button
+                    type="button"
+                    className="btn o"
+                    style={{ padding: '14px 22px' }}
+                    onClick={() => setTicketModalOpen(true)}
+                  >
+                    🎟 View Ticket
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ticket-pop-btn"
+                    style={{ padding: '14px 26px' }}
+                    onClick={() => onNextCar && onNextCar()}
+                  >
+                    Next Car →
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
           {/* Horizontal Steps Ribbon */}
           <div className="steps-ribbon">
-            {PLACEHOLDER_DIRECTIONS.map((stepText, idx) => {
-              const isLast = idx === PLACEHOLDER_DIRECTIONS.length - 1;
-              return (
-                <React.Fragment key={idx}>
-                  <div className={`step-pill ${isLast ? 'dest' : ''}`}>
-                    <div className="step-badge">{idx + 1}</div>
-                    <div className="step-text">{stepText}</div>
-                  </div>
-                  {!isLast && (
-                    <div className="step-arrow-divider" aria-hidden="true">
-                      ➔
+            {directionsVisible && routeData?.steps?.length ? (
+              routeData.steps.map((stepText, idx) => {
+                const isLast = idx === routeData.steps.length - 1;
+                return (
+                  <React.Fragment key={idx}>
+                    <div className={`step-pill ${isLast ? 'dest' : ''}`}>
+                      <div className="step-badge">{idx + 1}</div>
+                      <div className="step-text">{stepText}</div>
                     </div>
-                  )}
-                </React.Fragment>
-              );
-            })}
+                    {!isLast && (
+                      <div className="step-arrow-divider" aria-hidden="true">
+                        ➔
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })
+            ) : (
+              <div className="dir-empty">
+                {selectedBayObj
+                  ? `Nearest spot Bay ${selectedBayObj.id} (${selectedBayObj.lane}, ${selectedBayObj.meters}m) is highlighted. Click "View Direction" to see the lane route.`
+                  : 'No free bays available.'}
+              </div>
+            )}
           </div>
         </div>
       </main>
+
+      {/* ================= TICKET POPUP MODAL (REACT BITS TEAR TICKET) ================= */}
+      {ticketModalOpen && displayTicket && (
+        <div
+          className="ticket-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Parking Ticket Details"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeTicketModal();
+          }}
+        >
+          <div className="tear-modal-wrap">
+            <div className="tear-modal-topbar">
+              <span style={{ fontSize: 13.5, fontWeight: 700 }}>
+                {isDisplayTicketConfirmed
+                  ? `ParkFlow Official Ticket • #${displayTicket.ticketId} (Confirmed)`
+                  : `Confirm Your Parking Ticket • Bay ${displayTicket.slotId}`}
+              </span>
+              <button
+                type="button"
+                aria-label="Close ticket"
+                onClick={closeTicketModal}
+                style={{
+                  background: 'rgba(255,255,255,0.14)',
+                  color: '#fff',
+                  border: 0,
+                  width: 32,
+                  height: 32,
+                  borderRadius: '50%',
+                  fontSize: 16,
+                  cursor: 'pointer',
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="tear-modal-stage">
+              <TearTicket
+                key={displayTicket.slotId}
+                orientation="horizontal"
+                torn={Boolean(isDisplayTicketConfirmed && tornTickets[displayTicket.ticketId])}
+                onTear={() => {
+                  if (!isDisplayTicketConfirmed) {
+                    handleConfirmTicket();
+                  } else {
+                    setTornTickets((prev) => ({
+                      ...prev,
+                      [displayTicket.ticketId]: true,
+                    }));
+                  }
+                }}
+                width={600}
+                height={330}
+                stubSize={185}
+                radius={18}
+                holes={14}
+                holeSize={6}
+                notch={4}
+                roughness={0}
+                tearAngle={30}
+                stretch={30}
+                resistance={0.45}
+                rotate={2}
+                tilt
+                tiltMax={8}
+                tiltReach={260}
+                parallax={6}
+                perspective={1000}
+                background="#242831"
+                stubBackground="#1b2029"
+                color="#f6f4ef"
+                border
+                borderColor="rgba(247, 223, 148, 0.42)"
+                borderWidth={1.2}
+                recenter
+                ariaLabel={`Tear off parking stub to confirm Bay ${displayTicket.slotId}`}
+                stub={
+                  <div className="tt-stub">
+                    <div>
+                      <div className="tt-stub-label">Admit One • Stub</div>
+                      <div className="tt-stub-bay">{displayTicket.slotId}</div>
+                      <div style={{ fontSize: 11.5, color: 'rgba(245,245,245,0.75)', fontWeight: 600 }}>
+                        {displayTicket.lane}
+                      </div>
+                      <div className="tt-stub-plate">{displayTicket.plate}</div>
+                    </div>
+
+                    <div>
+                      <div style={{ fontSize: 11, color: 'rgba(245,245,245,0.7)', marginBottom: 2 }}>
+                        Valid until <strong style={{ color: '#fff' }}>{formatClock(displayTicket.validUntil)}</strong>
+                      </div>
+                      <div style={{ fontSize: 14, fontWeight: 800, color: 'var(--amber)' }}>
+                        {displayTicket.currency} {displayTicket.totalPrice}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="tt-barcode" aria-hidden="true" />
+                      <div style={{ fontSize: 10, color: 'rgba(245,245,245,0.65)', marginTop: 4 }}>
+                        {displayTicket.ticketId === 'PREVIEW' ? 'Ready to Confirm' : `No. ${displayTicket.ticketId}`}
+                      </div>
+                      <div className="tt-stub-hint" style={{ marginTop: 6 }}>
+                        ⇄ Pull stub to confirm
+                      </div>
+                    </div>
+                  </div>
+                }
+              >
+                <div className="tt-body">
+                  <div className="tt-head">
+                    <span className="tt-pill">ParkFlow Pass</span>
+                    <span className="tt-pill-stored">
+                      {isDisplayTicketConfirmed
+                        ? `✓ ${displayTicket.status === 'ACTIVE' ? 'Confirmed & Stored' : 'Exited'}`
+                        : '● Pending Confirmation'}
+                    </span>
+                  </div>
+
+                  <div className="tt-hero">
+                    <div>
+                      <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'rgba(245,245,245,0.6)' }}>
+                        Allocated Spot
+                      </div>
+                      <div className="tt-slot">Bay {displayTicket.slotId}</div>
+                    </div>
+                    <div className="tt-price">
+                      <strong>
+                        {displayTicket.currency} {displayTicket.totalPrice}
+                      </strong>
+                      <span>
+                        {displayTicket.currency} {displayTicket.hourlyRate}/hr × {displayTicket.durationHours} hr
+                        {displayTicket.durationHours === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="tt-grid">
+                    <div className="tt-kv">
+                      <span>Lane &amp; Aisle</span>
+                      <strong>{displayTicket.lane} • {displayTicket.aisle}</strong>
+                    </div>
+                    <div className="tt-kv">
+                      <span>Zone &amp; Distance</span>
+                      <strong>{displayTicket.zone} • {displayTicket.distanceMeters} m</strong>
+                    </div>
+                    <div className="tt-kv">
+                      <span>Vehicle &amp; Passengers</span>
+                      <strong>
+                        <span className="dot" style={{ background: displayTicket.color }} />
+                        {displayTicket.plate} ({displayTicket.passengers})
+                      </strong>
+                    </div>
+                    <div className="tt-kv">
+                      <span>Valid Until ({displayTicket.durationHours}h)</span>
+                      <strong style={{ color: '#b7f0c4' }}>
+                        {formatClock(displayTicket.validUntil)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="tt-foot">
+                    <span>Entry: {formatDate(displayTicket.issuedAt)} • {formatClock(displayTicket.issuedAt)}</span>
+                    <span>{displayTicket.ticketId === 'PREVIEW' ? 'Confirm to Issue' : `#${displayTicket.ticketId}`}</span>
+                  </div>
+                </div>
+              </TearTicket>
+            </div>
+
+            <div
+              className={`tear-modal-status ${isDisplayTicketConfirmed ? 'validated' : ''}`}
+            >
+              {isDisplayTicketConfirmed
+                ? `✓ Slot Selected & Confirmed! Ticket #${displayTicket.ticketId} for Bay ${displayTicket.slotId} (${displayTicket.lane}) is stored until ${formatClock(displayTicket.validUntil)}.`
+                : 'Drag & tear the right stub — or click "Confirm & Store Slot" below — to confirm and lock this spot.'}
+            </div>
+
+            <div className="tear-modal-actions">
+              <button
+                type="button"
+                className="btn o"
+                style={{ padding: '12px 24px', fontSize: 15 }}
+                onClick={closeTicketModal}
+              >
+                Close
+              </button>
+
+              {!isDisplayTicketConfirmed ? (
+                <button
+                  type="button"
+                  className="btn ticket-pop-btn"
+                  style={{ padding: '12px 26px', fontSize: 15 }}
+                  disabled={confirmBusy}
+                  onClick={handleConfirmTicket}
+                >
+                  {confirmBusy ? 'Confirming…' : 'Confirm & Store Slot ✓'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ticket-pop-btn"
+                  style={{ padding: '12px 26px', fontSize: 15 }}
+                  onClick={() => {
+                    closeTicketModal();
+                    if (onNextCar) onNextCar();
+                  }}
+                >
+                  Next Car →
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= STORED TICKETS MODAL ================= */}
+      {storedModalOpen && (
+        <div
+          className="ticket-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Stored Parking Tickets"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setStoredModalOpen(false);
+          }}
+        >
+          <div className="ticket-modal">
+            <div className="ticket-modal-head">
+              <div>
+                <span className="ticket-badge">Hash Map &amp; Ticket Log</span>
+                <h3>Stored Tickets ({activeStoredTickets.length})</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close stored tickets"
+                onClick={() => setStoredModalOpen(false)}
+                style={{
+                  background: 'rgba(255,255,255,0.14)',
+                  color: '#fff',
+                  border: 0,
+                  width: 36,
+                  height: 36,
+                  borderRadius: '50%',
+                  fontSize: 18,
+                  cursor: 'pointer',
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="ticket-modal-body">
+              <div className="stored-list">
+                {activeStoredTickets.map((t) => (
+                  <div key={t.ticketId} className="stored-row">
+                    <div>
+                      <div style={{ fontWeight: 800, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="dot" style={{ background: t.color }} />
+                        <span>{t.plate}</span>
+                        <span style={{ color: 'var(--gr)' }}>• Bay {t.slotId}</span>
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 3 }}>
+                        #{t.ticketId} • {t.lane} • {t.currency} {t.totalPrice} • Valid until {formatClock(t.validUntil)} ({t.status})
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn o"
+                        style={{ padding: '7px 12px', fontSize: 12.5 }}
+                        onClick={() => {
+                          setActiveTicket(t);
+                          setStoredModalOpen(false);
+                          setTicketModalOpen(true);
+                        }}
+                      >
+                        Ticket
+                      </button>
+                      {t.status === 'ACTIVE' && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: '7px 12px', fontSize: 12.5, background: 'var(--er)' }}
+                          onClick={() => handleReleaseFromHistory(t)}
+                        >
+                          Exit
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="ticket-modal-actions">
+                <button
+                  type="button"
+                  className="btn o"
+                  style={{ padding: '11px 22px', fontSize: 14 }}
+                  onClick={() => setStoredModalOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

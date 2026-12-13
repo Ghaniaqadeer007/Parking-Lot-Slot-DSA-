@@ -33,7 +33,9 @@ export default function ParkFlowApp() {
   const [color, setColor] = useState(CAR_COLORS[0]);
   const [plate, setPlate] = useState('');
   const [passengers, setPassengers] = useState('2');
+  const [durationHours, setDurationHours] = useState('2');
   const [plateError, setPlateError] = useState('');
+  const [carTurnIndex, setCarTurnIndex] = useState(0);
 
   const dispRef = useRef(null);
   const turbRef = useRef(null);
@@ -98,6 +100,17 @@ export default function ParkFlowApp() {
     const error = checkPlate(plate);
     setPlateError(error);
     if (!error) goToPage('map');
+  }
+
+  function handleNextCar() {
+    const nextIdx = (carTurnIndex + 1) % CAR_COLORS.length;
+    setCarTurnIndex(nextIdx);
+    setPlate('');
+    setPlateError('');
+    setPassengers('2');
+    setDurationHours('2');
+    setColor(CAR_COLORS[nextIdx]);
+    goToPage('details');
   }
 
   return (
@@ -243,7 +256,7 @@ export default function ParkFlowApp() {
                   Format: 2–3 letters, hyphen, 3–4 digits (e.g. LEA-1234, LE-123)
                 </small>
 
-                {/* Passengers */}
+                {/* Passengers & Parking Duration */}
                 <div className="row" style={{ marginTop: 14 }}>
                   <div>
                     <label className="f" htmlFor="ps">
@@ -259,6 +272,23 @@ export default function ParkFlowApp() {
                       <option value="3">3</option>
                       <option value="4">4</option>
                       <option value="5+">5+</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="f" htmlFor="dur">
+                      Parking duration
+                    </label>
+                    <select
+                      id="dur"
+                      value={durationHours}
+                      onChange={(e) => setDurationHours(e.target.value)}
+                    >
+                      <option value="1">1 hour</option>
+                      <option value="2">2 hours</option>
+                      <option value="3">3 hours</option>
+                      <option value="4">4 hours</option>
+                      <option value="6">6 hours</option>
+                      <option value="8">8 hours</option>
                     </select>
                   </div>
                 </div>
@@ -329,7 +359,10 @@ export default function ParkFlowApp() {
             plate: plate.trim().toUpperCase() || 'LEA-1234',
             color,
             passengers,
+            durationHours: Number(durationHours) || 2,
           }}
+          onBack={() => goToPage('details')}
+          onNextCar={handleNextCar}
         />
       )}
 
